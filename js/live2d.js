@@ -1,0 +1,1631 @@
+/* ── 看板娘 ────────────────────────────────────────────────────────────────
+   右下角一个 Live2D 小人，点开能说话。人设走站里那份 skill 的访客版。
+
+   几处刻意的选择：
+   - 全部 DOM 由脚本创建，不改主题模板，也不改 layout.pug。
+   - 首屏之后才加载，模型 1.8 MB + 引擎 770 KB，不能拖慢首屏。
+   - 手机上不自动加载，先给一个小圆点，点了才下模型。
+   - 容器 pointer-events: none，只有人物躯干那一小块热区可点。
+   ------------------------------------------------------------------------ */
+(function () {
+  'use strict';
+
+  if (window.__l2dBooted) return;
+  window.__l2dBooted = true;
+
+  var CFG = {
+    vendor: '/live2d/vendor/',
+    model: '/live2d/models/feiyu/feiyu.model3.json',
+    preview: '/live2d/models/feiyu/preview.webp',
+    api: (window.__BLOG_API_BASE__ || '') + '/api/chat',
+    delay: 2600,
+    turns: 8
+  };
+
+  /* ── 站主身份 ──────────────────────────────────────────────────────
+
+     在 URL 后面加 #l2d-owner=口令 认领一次，之后记在 localStorage。
+     用 hash 不用 query：hash 不会发到服务器，也不会进访问日志。
+     认领完立刻把 hash 抹掉，免得留在浏览器历史里。 */
+  var OWNER_KEY = 'l2d-owner-v1';
+  var ownerToken = '';
+
+  (function readOwner() {
+    var m = String(location.hash || '').match(/l2d-owner=([A-Za-z0-9_-]{8,64})/);
+    if (m) {
+      ownerToken = m[1];
+      try { localStorage.setItem(OWNER_KEY, ownerToken); } catch (e) {}
+      try { history.replaceState(null, '', location.pathname + location.search); } catch (e) {}
+      return;
+    }
+    try { ownerToken = localStorage.getItem(OWNER_KEY) || ''; } catch (e) {}
+  })();
+
+  /* 访客标识：本地随机生成一个 v- 开头的 id，只用来让看板娘记得常客。
+     不关联 IP、不跨设备，清掉 localStorage 就换一个新身份。 */
+  var VISITOR_KEY = 'l2d-visitor-v1';
+  var visitorId = '';
+  (function readVisitor() {
+    try {
+      visitorId = localStorage.getItem(VISITOR_KEY) || '';
+      if (/^v-[A-Za-z0-9_-]{8,40}$/.test(visitorId)) return;
+      var arr = new Uint8Array(8);
+      if (window.crypto && window.crypto.getRandomValues) window.crypto.getRandomValues(arr);
+      else for (var i = 0; i < arr.length; i++) arr[i] = Math.floor(Math.random() * 256);
+      var hex = '';
+      for (var k = 0; k < arr.length; k++) hex += ('0' + arr[k].toString(16)).slice(-2);
+      visitorId = 'v-' + hex;
+      localStorage.setItem(VISITOR_KEY, visitorId);
+    } catch (e) { visitorId = ''; }
+  })();
+
+  /* 当前上下文，每次都带给后端。她要知道你在哪个页面、在听什么。 */
+  function pageContext() {
+    var song = '', playing = false;
+    var mp = window.__mp;
+    if (mp && mp.audio && mp.audio.src) {
+      playing = !mp.audio.paused;
+      var t = document.querySelector('.music-dock__title');
+      song = t ? String(t.textContent || '').trim() : '';
+    }
+    return { page: location.pathname, song: song, playing: playing };
+  }
+
+  /* 执行一个工具调用。
+
+     原生 function calling：后端把模型返回的 tool_calls 翻译成
+     SSE 里的 event: act，这里只负责根据 name + args 做事。
+     全部是浏览器里的可逆操作，服务端不执行任何东西。 */
+  function runTool(name, args) {
+    args = args || {};
+
+    if (name === 'set_theme') {
+      var mode = args.mode === 'light' ? 'light' : 'dark';
+      var isDark = mode === 'dark';
+      var current = document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light';
+      var darkBtn = document.getElementById('darkmode');
+      /* 走 Butterfly 原生切换与 saveToLocal（JSON + expiry），
+         避免直接写裸字符串被 Butterfly 下次启动时 JSON.parse 失败删掉，
+         也不额外挂 .dark 类导致后续手动切浅色时残留。 */
+      if (darkBtn && current !== mode) {
+        darkBtn.click();
+      } else {
+        if (window.btf && window.btf.activateDarkMode && window.btf.activateLightMode) {
+          isDark ? window.btf.activateDarkMode() : window.btf.activateLightMode();
+        } else {
+          document.documentElement.setAttribute('data-theme', mode);
+        }
+        if (window.btf && window.btf.saveToLocal) {
+          window.btf.saveToLocal.set('theme', mode, 2);
+        } else {
+          try {
+            localStorage.setItem('theme', JSON.stringify({ value: mode, expiry: Date.now() + 2 * 86400000 }));
+          } catch (e) {}
+        }
+      }
+      return true;
+    }
+
+    if (name === 'control_music') {
+      var mp = window.__mp;
+      if (!mp || !mp.audio) return false;
+      if (args.action === 'play') {
+        if (mp.control) return !!mp.control('play');
+        if (!mp.audio.src) return false;
+        mp.audio.play().catch(function () {});
+        return true;
+      }
+      if (args.action === 'pause') {
+        if (mp.control) return !!mp.control('pause');
+        mp.audio.pause();
+        return true;
+      }
+      if (args.action === 'next' && mp.control) return !!mp.control('next');
+      if (args.action === 'prev' && mp.control) return !!mp.control('prev');
+      return false;
+    }
+
+    if (name === 'toggle_lyric') {
+      var show = args.show !== false;
+      if (window.__mp && window.__mp.control) {
+        window.__mp.control('lyric', show);
+      } else {
+        document.body.classList.toggle('lyric-on', show);
+      }
+      return true;
+    }
+
+    if (name === 'reset_position') {
+      try { localStorage.removeItem('l2d-pos-v1'); } catch (e) {}
+      if (typeof setPos === 'function') setPos(0, 0, true);
+      return true;
+    }
+
+    return false;
+  }
+
+  /* 流式渲染时把 [[ACT:xxx]] 截掉，别让标记在气泡里闪一下 */
+  function stripAct(s) {
+    var i = s.indexOf('[[');
+    return i >= 0 ? s.slice(0, i) : s;
+  }
+
+  var LOG_KEY = 'l2d-log-v1';
+
+  var STATE = {
+    booting: false,
+    ready: false,
+    open: false,
+    busy: false,
+    speaking: false,
+    interacted: false,
+    history: []
+  };
+
+  /* 刷新后还留着上次聊到哪。关掉标签页就清 */
+  STATE.history = loadLog();
+
+  /* 被摸头的反应。轻一点，别一惊一乍：她只是被人顺手摸了一下。 */
+  var PATS = [
+    '……干嘛',
+    '头发要乱了',
+    '唔',
+    '摸头长不高的',
+    '就一下啊',
+    '你手挺凉'
+  ];
+
+  var GREETINGS = [
+    '来了，随便看',
+    '想聊什么？站里的事我大概都知道',
+    '七篇，写的都是踩过的坑',
+    '有问题问我，答不上来我会说不知道',
+    '慢点看，不着急',
+    '这站空过十个月，最近才有点人气'
+  ];
+
+  var el = {};
+  var app = null;
+  var model = null;
+  var raf = 0;
+  var anim = null;
+  var lastReact = 0;
+  var mix = {};        /* 参数 → 当前叠加量 */
+  var lastTick = 0;
+  var hover = 0;       /* 悬停强度 0..1，单独一条平滑曲线 */
+  var hoverOn = false;
+  var hoverTimer = 0;
+
+  /* 拖动：pos 是「从右下角往左上偏多少」，永远 >= 0。
+     不用 left/top，是因为容器本来就是 right:0; bottom:0，
+     换成 left/top 还要在 resize 时重算；而 translate 不参与布局，
+     拖的时候不会触发重排，气泡和热区作为 .l2d 的 absolute 子节点
+     也会自动跟着走。 */
+  var DRAG = { minDist: 4, key: 'l2d-pos-v1' };
+  var pos = { x: 0, y: 0 };
+  var drag = { on: false, id: 0, sx: 0, sy: 0, ox: 0, oy: 0,
+               moved: false, justDragged: false };
+
+  function pick(arr) {
+    return arr[Math.floor(Math.random() * arr.length)];
+  }
+
+  /* ── 动作 ──────────────────────────────────────────────────────────────
+     这套模型作者只给了表情，没有 motion 文件。本来可以自己写 motion3.json，
+     但 pixi-live2d-display 一旦开始播 motion 就会跳过自动眨眼——她会一直
+     瞪着不眨眼。所以动作直接在主循环里用缓动函数推参数：每帧写一次，
+     Cubism 下一帧自己重置回默认值，互不干扰，眨眼照常。
+
+     参数方向是实测出来的：AngleY 正 = 低头、负 = 抬头；AngleX 正 = 转向
+     画面左侧；AngleZ 正 = 向左歪头。身体角度和手臂都是物理输出，写了也会
+     被物理覆盖，所以只用头部和五官。 */
+  function smooth(u, a, b) {
+    if (u <= a) return 0;
+    if (u >= b) return 1;
+    var x = (u - a) / (b - a);
+    return x * x * (3 - 2 * x);
+  }
+
+  function hold(u, a, b) {
+    return smooth(u, 0, a) * (1 - smooth(u, b, 1));
+  }
+
+  var ANIMS = {
+    /* 点头：先快后慢地低一下 */
+    nod: { dur: 1.05, fn: function (u) {
+      var b = Math.sin(Math.PI * u);
+      b = b * b;
+      return { ParamAngleY: 15 * b, ParamAngleZ: -1.6 * b };
+    } },
+
+    /* 摇头：左右各一个来回，两头淡入淡出 */
+    shake: { dur: 1.5, fn: function (u) {
+      var env = Math.sin(Math.PI * u);
+      var x = 13 * Math.sin(2 * Math.PI * 1.7 * u) * env;
+      return { ParamAngleX: x, ParamAngleZ: -x * 0.18 };
+    } },
+
+    /* 歪头：抬起来停一会儿，眼睛跟着往左上瞟 */
+    tilt: { dur: 2.6, fn: function (u) {
+      var h = hold(u, 0.16, 0.78);
+      return {
+        ParamAngleZ: 16 * h,
+        ParamAngleX: 3.5 * h,
+        ParamEyeBallY: 0.32 * h,
+        ParamEyeBallX: -0.2 * h,
+        ParamBrowLY: 0.22 * h
+      };
+    } },
+
+    /* 思考：歪头 + 眼睛往右上 + 抿嘴 */
+    think: { dur: 2.8, fn: function (u) {
+      var h = hold(u, 0.14, 0.82);
+      return {
+        ParamAngleZ: 10 * h,
+        ParamAngleY: -4.5 * h,
+        ParamEyeBallY: 0.5 * h,
+        ParamEyeBallX: 0.3 * h,
+        ParamBrowLY: 0.3 * h,
+        ParamBrowRY: 0.3 * h,
+        ParamMouthForm: 0.2 * h
+      };
+    } },
+
+    /* 惊讶：抬头、张嘴、挑眉，带一点抖 */
+    surprise: { dur: 1.0, fn: function (u) {
+      var b = Math.sin(Math.PI * Math.pow(u, 0.72));
+      return {
+        ParamAngleY: -11 * b,
+        ParamAngleZ: 2.2 * Math.sin(4 * Math.PI * u) * b,
+        ParamMouthOpenY: 0.5 * b,
+        ParamBrowLY: 0.85 * b,
+        ParamBrowRY: 0.85 * b
+      };
+    } },
+
+    /* 打盹：慢慢低头闭眼，最后惊醒抬头 */
+    sleepy: { dur: 3.6, fn: function (u) {
+      var wake = smooth(u, 0.84, 0.94);
+      var k = smooth(u, 0.06, 0.42) * (1 - wake);
+      var shut = smooth(u, 0.3, 0.5) * (1 - smooth(u, 0.86, 0.93));
+      return {
+        ParamAngleY: 13 * k,
+        ParamAngleZ: 5 * k,
+        ParamEyeLOpen: 1 - 0.94 * shut,
+        ParamEyeROpen: 1 - 0.94 * shut,
+        ParamMouthOpenY: 0.12 * shut
+      };
+    } },
+
+    /* 开心：闭眼笑，微微抬头 */
+    happy: { dur: 1.5, fn: function (u) {
+      var b = Math.sin(Math.PI * u);
+      var e = Math.min(1, b * 1.6);
+      return {
+        ParamAngleY: -5 * b,
+        ParamEyeSmile: 0.9 * e,
+        ParamEyeLOpen: 1 - 0.9 * e,
+        ParamEyeROpen: 1 - 0.9 * e,
+        ParamMouthOpenY: 0.22 * b,
+        ParamMouthForm: 0.55 * b
+      };
+    } },
+
+    /* 瞽一眼：眼球先过去，头慢半拍跟上，眼睛先收回来 */
+    glance: { dur: 2.2, fn: function (u) {
+      var eye = smooth(u, 0.02, 0.16) * (1 - smooth(u, 0.70, 0.86));
+      var head = smooth(u, 0.16, 0.44) * (1 - smooth(u, 0.74, 0.96));
+      return {
+        ParamEyeBallX: -0.72 * eye,
+        ParamEyeBallY: 0.2 * eye,
+        ParamAngleX: -12 * head,
+        ParamAngleY: -3 * head,
+        ParamAngleZ: 3 * head
+      };
+    } },
+
+    /* 叹气：低头、眼睛半闭、嘴角往下、眉毛内侧压 */
+    sigh: { dur: 3.0, fn: function (u) {
+      var h = hold(u, 0.20, 0.70);
+      return {
+        ParamAngleY: 11 * h,
+        ParamAngleZ: -3.5 * h,
+        ParamEyeLOpen: 1 - h,
+        ParamEyeROpen: 1 - h,
+        ParamMouthForm: -0.55 * h,
+        ParamBrowLAngle: 0.3 * h,
+        ParamBrowRAngle: 0.3 * h,
+        ParamBrowLY: -0.2 * h,
+        ParamBrowRY: -0.2 * h
+      };
+    } },
+
+    /* 鼓嘴：把头别开、嘴角往下拉、眼睛耷下来 */
+    pout: { dur: 2.6, fn: function (u) {
+      var h = hold(u, 0.14, 0.80);
+      return {
+        ParamAngleX: 14 * h,
+        ParamAngleY: 3 * h,
+        ParamAngleZ: 6 * h,
+        ParamMouthForm: -0.8 * h,
+        ParamMouthX: 0.35 * h,
+        ParamBrowLY: -0.35 * h,
+        ParamBrowRY: -0.35 * h
+      };
+    } },
+
+    /* 吓一跳：猛地抬头、挑眉、张嘴，然后带一点抖地回落 */
+    startle: { dur: 0.9, fn: function (u) {
+      var env = u < 0.14 ? u / 0.14 : Math.pow(1 - (u - 0.14) / 0.86, 2);
+      return {
+        ParamAngleY: -18 * env,
+        ParamAngleZ: 4.5 * Math.sin(7 * Math.PI * u) * env,
+        ParamMouthOpenY: 0.45 * env,
+        ParamBrowLY: 1 * env,
+        ParamBrowRY: 1 * env
+      };
+    } },
+
+    /* 害羞：低头别开脸、脸红、眼神往下躲 */
+    shy: { dur: 3.0, fn: function (u) {
+      var h = hold(u, 0.18, 0.78);
+      return {
+        ParamAngleY: 8 * h,
+        ParamAngleX: -11 * h,
+        ParamAngleZ: 7 * h,
+        ParamEyeBallX: -0.5 * h,
+        ParamEyeBallY: -0.3 * h,
+        PARAM_EXP4: h,
+        ParamMouthForm: 0.35 * h,
+        ParamBrowLY: 0.2 * h,
+        ParamBrowRY: 0.2 * h
+      };
+    } },
+
+    /* 打哈欠：仰头、闭眼、张大嘴 */
+    yawn: { dur: 3.4, fn: function (u) {
+      var open = smooth(u, 0.10, 0.30) * (1 - smooth(u, 0.72, 0.86));
+      var shut = smooth(u, 0.14, 0.34) * (1 - smooth(u, 0.74, 0.88));
+      return {
+        ParamAngleY: -13 * open,
+        ParamAngleZ: 3 * open,
+        ParamEyeLOpen: 1 - shut,
+        ParamEyeROpen: 1 - shut,
+        ParamMouthOpenY: 0.8 * open,
+        ParamBrowLY: 0.45 * open,
+        ParamBrowRY: 0.45 * open
+      };
+    } },
+
+    /* 伸懒腰：仰头闭眼、眉毛抬起，末尾轻轻一抖 */
+    stretch: { dur: 3.2, fn: function (u) {
+      var h = hold(u, 0.18, 0.78);
+      var shiver = Math.sin(14 * Math.PI * u) * hold(u, 0.72, 0.92) * 0.9;
+      return {
+        ParamAngleY: -13 * h,
+        ParamAngleZ: 3.5 * h + shiver,
+        ParamEyeLOpen: 1 - 0.96 * h,
+        ParamEyeROpen: 1 - 0.96 * h,
+        ParamMouthForm: 0.35 * h,
+        ParamBrowLY: 0.5 * h,
+        ParamBrowRY: 0.5 * h
+      };
+    } },
+
+    /* 东张西望：头先往左，停一下，再往右，眼神比头快半拍 */
+    lookAround: { dur: 3.8, fn: function (u) {
+      var left = hold(u, 0.10, 0.42);
+      var right = hold(u, 0.50, 0.86);
+      var look = right - left;
+      var eyeLead = hold(u, 0.04, 0.34) - hold(u, 0.44, 0.80);
+      return {
+        ParamAngleX: 15 * look,
+        ParamAngleZ: 2.2 * look,
+        ParamEyeBallX: -0.55 * look + 0.12 * eyeLead,
+        ParamBrowLY: 0.18 * Math.abs(look),
+        ParamBrowRY: 0.18 * Math.abs(look)
+      };
+    } },
+
+    /* 哼歌：跟着拍子轻轻点头，眼睛弯起来，嘴微张 */
+    hum: { dur: 3.6, fn: function (u) {
+      var env = Math.sin(Math.PI * u);
+      var beat = Math.sin(2 * Math.PI * 3.2 * u);
+      return {
+        ParamAngleY: 3.2 * beat * env,
+        ParamAngleZ: 2.6 * Math.sin(2 * Math.PI * 1.6 * u) * env,
+        ParamEyeSmile: 0.55 * env,
+        ParamMouthForm: 0.5 * env,
+        ParamMouthOpenY: (0.16 + 0.1 * Math.abs(beat)) * env
+      };
+    } },
+
+    /* 偷看：低着头，眼睛从下往上看你，一边眉毛挑起来 */
+    peek: { dur: 2.8, fn: function (u) {
+      var h = hold(u, 0.16, 0.82);
+      return {
+        ParamAngleY: 9 * h,
+        ParamAngleX: 7 * h,
+        ParamAngleZ: -4 * h,
+        ParamEyeBallY: 0.45 * h,
+        ParamEyeBallX: -0.35 * h,
+        ParamBrowLY: 0.42 * h,
+        ParamMouthForm: -0.15 * h
+      };
+    } },
+
+    /* 慢慢摇：放松地左右晃，眼睛带着笑 */
+    sway: { dur: 3.4, fn: function (u) {
+      var env = Math.sin(Math.PI * u);
+      var w = Math.sin(2 * Math.PI * 1.2 * u);
+      return {
+        ParamAngleZ: 6.5 * w * env,
+        ParamAngleX: 3 * w * env,
+        ParamEyeSmile: 0.35 * env,
+        ParamMouthForm: 0.3 * env,
+        ParamEyeBallY: 0.12 * env
+      };
+    } },
+
+    /* 笑眯眼：《》眼 + 嘴角上扬，头轻轻一歪 */
+    squint: { dur: 1.6, fn: function (u) {
+      var b = Math.sin(Math.PI * u);
+      var e = Math.min(1, b * 1.5);
+      return {
+        PARAM_EXP5: -0.9 * e,
+        ParamEyeSmile: 0.7 * e,
+        ParamAngleY: -3 * b,
+        ParamAngleZ: 5 * b,
+        ParamMouthForm: 0.65 * b
+      };
+    } },
+
+    /* 瞪大眼：O_O 眼 + 挑眉 + 微微抬头 */
+    wide: { dur: 1.3, fn: function (u) {
+      var b = Math.sin(Math.PI * Math.pow(u, 0.75));
+      return {
+        PARAM_EXP5: 0.9 * b,
+        ParamBrowLY: 0.75 * b,
+        ParamBrowRY: 0.75 * b,
+        ParamAngleY: -5 * b,
+        ParamMouthOpenY: 0.22 * b
+      };
+    } },
+
+    /* 晕乎乎：X_X 眼、头左右晃，嘴角耷拉 */
+    dizzy: { dur: 2.2, fn: function (u) {
+      var env = Math.sin(Math.PI * u);
+      var w = Math.sin(2 * Math.PI * 2.6 * u);
+      return {
+        PARAM_EXP6: 0.95 * env,
+        ParamAngleZ: 9 * w * env,
+        ParamAngleX: 4 * w * env,
+        ParamMouthForm: -0.45 * env,
+        ParamBrowLY: -0.25 * env,
+        ParamBrowRY: -0.25 * env
+      };
+    } },
+
+    /* 无语脸黑：脸黑一下 + 别开头 */
+    annoyed: { dur: 2.4, fn: function (u) {
+      var h = hold(u, 0.16, 0.78);
+      return {
+        PARAM_EXP3: 0.8 * h,
+        ParamAngleX: 11 * h,
+        ParamAngleY: 4 * h,
+        ParamMouthForm: -0.55 * h,
+        ParamBrowLY: -0.3 * h,
+        ParamBrowRY: -0.3 * h
+      };
+    } },
+
+    /* 打瞌睡流口水：头一点一点，眼睛闭着，嘴角挂一点 */
+    drool: { dur: 4.2, fn: function (u) {
+      var h = hold(u, 0.12, 0.86);
+      var nod = Math.sin(2 * Math.PI * 2 * u);
+      return {
+        PARAM_EXP7: 0.85 * h,
+        ParamAngleY: 11 * h + 3 * nod * h,
+        ParamAngleZ: 4 * h,
+        ParamEyeLOpen: 1 - 0.95 * h,
+        ParamEyeROpen: 1 - 0.95 * h,
+        ParamMouthOpenY: 0.12 * h
+      };
+    } }
+  };
+
+  /* 点她的时候随机挑一个。nod / tilt / glance 权重高一点，太爱演反而吵。 */
+  var REACTIONS = [
+    'nod', 'nod', 'nod', 'tilt', 'tilt', 'glance', 'glance',
+    'shake', 'sigh', 'pout', 'surprise', 'startle', 'shy', 'yawn', 'happy', 'sleepy',
+    'squint', 'wide', 'dizzy', 'annoyed'
+  ];
+  var lastReaction = '';
+
+  function react(name) {
+    var a = ANIMS[name];
+    if (!a) return;
+    lastReact = Date.now();
+    anim = { t0: performance.now(), dur: a.dur * 1000, fn: a.fn };
+  }
+
+  function reactRandom() {
+    var n = pick(REACTIONS);
+    if (n === lastReaction) n = pick(REACTIONS);
+    lastReaction = n;
+    react(n);
+  }
+
+  /* 没人理她的时候，隔十几二十秒自己动一下，像 Hiyori 那几段循环待机。
+     不常驻：常驻会一直压着光标跟随，鼠标一动她就僵在那里。 */
+  var QUIET = [
+    'glance', 'glance', 'sigh', 'tilt', 'tilt', 'yawn', 'pout',
+    'lookAround', 'lookAround', 'hum', 'sway', 'peek', 'stretch',
+    'squint', 'drool'
+  ];
+  var idleTimer = 0;
+
+  function scheduleIdle() {
+    clearTimeout(idleTimer);
+    idleTimer = setTimeout(function () {
+      if (STATE.ready && !STATE.busy && !anim && Date.now() - lastReact > 6000) {
+        react(pick(QUIET));
+      }
+      scheduleIdle();
+    }, 11000 + Math.random() * 13000);
+  }
+
+  var scriptCache = {};
+  var domGlobalBound = false;
+  var modelGlobalBound = false;
+  var bootRetried = false;
+
+  /* 站点是静态托管的：部署换成新的那一刻，或者网络抖一下，
+     某个脚本就可能拿不到。以前一次失败就永久停在「转圈 + 触发按钮」，
+     得手动点一下才恢复。这里退避重试一次，带个查询串绕开失败缓存。 */
+  function loadScript(src, attempt) {
+    attempt = attempt || 0;
+    var key = attempt ? src + '#' + attempt : src;
+    if (scriptCache[key]) return scriptCache[key];
+
+    scriptCache[key] = new Promise(function (resolve, reject) {
+      var s = document.createElement('script');
+      s.src = attempt ? src + '?r=' + attempt : src;
+      s.async = false;
+      s.onload = function () {
+        if (attempt) scriptCache[src] = scriptCache[key];
+        resolve();
+      };
+      s.onerror = function () {
+        s.remove();
+        delete scriptCache[key];
+        if (attempt < 1) {
+          setTimeout(function () {
+            loadScript(src, attempt + 1).then(resolve, reject);
+          }, 700);
+          return;
+        }
+        reject(new Error('脚本加载失败 ' + src));
+      };
+      document.head.appendChild(s);
+    });
+    return scriptCache[key];
+  }
+
+  var previewTries = 0;
+
+  /* 静态图同样会被瞬时 404 打到。失败就退避重试几次；
+     最终仍失败则清掉 src —— 让那块地方空着，也别留一个破损图标。 */
+  function loadPreview() {
+    var img = el.preview;
+    if (!img) return;
+
+    img.onerror = function () {
+      if (previewTries >= 3) {
+        img.onerror = null;
+        img.removeAttribute('src');
+        return;
+      }
+      previewTries++;
+      var wait = previewTries === 1 ? 700 : (previewTries === 2 ? 2000 : 5000);
+      setTimeout(function () {
+        img.src = CFG.preview + '?r=' + previewTries;
+      }, wait);
+    };
+
+    if (!img.getAttribute('src')) img.src = CFG.preview;
+  }
+
+  function debounce(fn, ms) {
+    var t = 0;
+    return function () {
+      clearTimeout(t);
+      t = setTimeout(fn, ms);
+    };
+  }
+
+  /* 她得知道自己在哪一页。pjax 换页后 location 会变，所以每次现算。 */
+  function contextLine() {
+    var title = (document.title || '').split('|')[0].trim();
+    var path = location.pathname;
+    if (path.indexOf('/post/') === 0 && title) {
+      return '这篇《' + title + '》，看完了？有不懂的问我';
+    }
+    if (path.indexOf('/music/') === 0) return '在听歌啊，歌单是我接的';
+    if (path === '/' || path === '/index.html') return '欢迎，上面几篇都是最近写的';
+    if (path.indexOf('/archives') === 0) return '都在这儿了，按时间排的';
+    return '';
+  }
+
+  function buildDom() {
+    var root = document.createElement('div');
+    root.className = 'l2d';
+    root.id = 'l2d';
+    root.innerHTML =
+      '<div class="l2d-canvas">' +
+      '  <img class="l2d-preview" alt="" decoding="async">' +
+      '</div>' +
+      '<div class="l2d-bar" aria-hidden="true"><i></i></div>' +
+      '<div class="l2d-head" role="button" aria-label="摸摸头"></div>' +
+      '<div class="l2d-hit" role="button" tabindex="0" aria-label="跟看板娘说话"></div>' +
+      '<div class="l2d-bubble" hidden>' +
+      '  <div class="l2d-paper">' +
+      '    <div class="l2d-card-head">' +
+      '      <span class="l2d-avatar" aria-hidden="true">风</span>' +
+      '      <div class="l2d-headmeta">' +
+      '        <span class="l2d-who">风月酌酒</span>' +
+      '        <span class="l2d-sub">窗边闲谈</span>' +
+      '      </div>' +
+      '      <time class="l2d-clock"></time>' +
+      '      <button class="l2d-close" type="button" aria-label="收起对话框">×</button>' +
+      '    </div>' +
+      '    <div class="l2d-log" role="log" aria-live="polite"></div>' +
+      '    <form class="l2d-form">' +
+      '      <input class="l2d-input" type="text" maxlength="120" autocomplete="off" ' +
+      '             enterkeyhint="send" placeholder="跟她说点什么…" aria-label="对看板娘说的话">' +
+      '      <button class="l2d-send" type="submit" aria-label="发送">' +
+      '        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h14M12 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>' +
+      '      </button>' +
+      '    </form>' +
+      '  </div>' +
+      '</div>' +
+      '<button class="l2d-trigger" type="button" hidden aria-label="叫看板娘出来">风</button>';
+
+    document.body.appendChild(root);
+
+    el.root = root;
+    el.canvas = root.querySelector('.l2d-canvas');
+    el.preview = root.querySelector('.l2d-preview');
+    el.head = root.querySelector('.l2d-head');
+    el.hit = root.querySelector('.l2d-hit');
+    el.bubble = root.querySelector('.l2d-bubble');
+    el.log = root.querySelector('.l2d-log');
+    el.clock = root.querySelector('.l2d-clock');
+    el.live = null;          /* 正在流式写入的那个 .l2d-say */
+    el.form = root.querySelector('.l2d-form');
+    el.input = root.querySelector('.l2d-input');
+    el.send = root.querySelector('.l2d-send');
+    el.close = root.querySelector('.l2d-close');
+    el.trigger = root.querySelector('.l2d-trigger');
+
+    el.hit.addEventListener('click', onPoke);
+    el.hit.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onPoke(); }
+    });
+
+    /* 摸头：头顶单独一块热区，因为它不在身体热区的范围内。
+       这块不给 tabindex——摸头是彩蛋，键盘用户走身体热区就好，
+       多一个 Tab 停靠点反而让人迷惑。 */
+    el.head.addEventListener('click', onPat);
+
+    /* 悬停：两块热区各绑一对，用 80ms 延迟关闭避免从头顶滑到身体时
+       中间那一下 leave 把状态抖断。 */
+    [el.head, el.hit].forEach(function (node) {
+      node.addEventListener('pointerenter', onHoverIn);
+      node.addEventListener('pointerleave', onHoverOut);
+
+      /* 拖动。两块热区都能拖，拖的是整个容器。
+         setPointerCapture 之后 move/up 会一直发到按下时那个节点，
+         拖出热区、拖到屏幕边上都不会断。 */
+      node.addEventListener('pointerdown', onDragStart);
+      node.addEventListener('pointermove', onDragMove);
+      node.addEventListener('pointerup', onDragEnd);
+      node.addEventListener('pointercancel', onDragEnd);
+    });
+    el.form.addEventListener('submit', function (e) {
+      e.preventDefault();
+      var q = el.input.value;
+      el.input.value = '';
+      ask(q);
+    });
+    el.close.addEventListener('click', function () {
+      closeBubble();
+    });
+    el.trigger.addEventListener('click', function () {
+      el.trigger.hidden = true;
+      boot();
+    });
+
+    if (!domGlobalBound) {
+      domGlobalBound = true;
+      document.addEventListener('click', function (e) {
+        if (!STATE.open || !el.root) return;
+        if (el.root.contains(e.target)) return;
+        closeBubble();
+      });
+
+      document.addEventListener('keydown', function (e) {
+        if (e.key === 'Escape' && STATE.open) closeBubble();
+      });
+    }
+  }
+
+  function openBubble() {
+    STATE.open = true;
+    el.bubble.hidden = false;
+    requestAnimationFrame(function () {
+      el.bubble.classList.add('is-open');
+      scrollLog();
+    });
+  }
+
+  function closeBubble() {
+    STATE.open = false;
+    el.bubble.classList.remove('is-open');
+    setTimeout(function () {
+      if (!STATE.open) el.bubble.hidden = true;
+    }, 240);
+  }
+
+  /* ── 消息流 ───────────────────────────────────────────────────────
+
+     一张纸，按时间往上堆消息。她靠左，你靠右。
+
+     渲染不用 innerHTML 拼字符串：一是别养成习惯，二是流式时每秒重建
+     十几次，建 DOM 节点比反复解析字符串稳。
+
+     Markdown 只认三种：**粗体**、`行内代码`、- 列表。
+     模型实际会写的也就这些，认全了反而容易把正常文本误判成语法。 */
+
+  function inline(node, s) {
+    var re = /\*\*([^*]+)\*\*|`([^`]+)`/g;
+    var last = 0;
+    var m;
+    while ((m = re.exec(s)) !== null) {
+      if (m.index > last) node.appendChild(document.createTextNode(s.slice(last, m.index)));
+      if (m[1] != null) {
+        var b = document.createElement('strong');
+        b.textContent = m[1];
+        node.appendChild(b);
+      } else {
+        var c = document.createElement('code');
+        c.textContent = m[2];
+        node.appendChild(c);
+      }
+      last = m.index + m[0].length;
+    }
+    if (last < s.length) node.appendChild(document.createTextNode(s.slice(last)));
+  }
+
+  function renderRich(node, text) {
+    node.textContent = '';
+    var lines = String(text || '').split('\n');
+    var list = null;
+    var para = [];
+
+    function flush() {
+      if (!para.length) return;
+      var p = document.createElement('p');
+      inline(p, para.join('\n'));
+      node.appendChild(p);
+      para = [];
+    }
+
+    for (var i = 0; i < lines.length; i++) {
+      var ln = lines[i];
+      var m;
+
+      if ((m = ln.match(/^\s*[-*]\s+(.+)$/))) {
+        flush();
+        if (!list || list.tagName !== 'UL') {
+          list = document.createElement('ul');
+          node.appendChild(list);
+        }
+        var li = document.createElement('li');
+        inline(li, m[1]);
+        list.appendChild(li);
+        continue;
+      }
+
+      if ((m = ln.match(/^\s*\d+[.)]\s+(.+)$/))) {
+        flush();
+        if (!list || list.tagName !== 'OL') {
+          list = document.createElement('ol');
+          node.appendChild(list);
+        }
+        var li2 = document.createElement('li');
+        inline(li2, m[1]);
+        list.appendChild(li2);
+        continue;
+      }
+
+      list = null;
+      if (!ln.trim()) { flush(); continue; }
+      para.push(ln);
+    }
+    flush();
+  }
+
+  function scrollLog() {
+    if (el.log) el.log.scrollTop = el.log.scrollHeight;
+  }
+
+  function clockText() {
+    var d = new Date();
+    var h = d.getHours();
+    var m = d.getMinutes();
+    return (h < 10 ? '0' : '') + h + ':' + (m < 10 ? '0' : '') + m;
+  }
+
+  function pushMsg(role, text, ephemeral) {
+    var wrap = document.createElement('div');
+    wrap.className = 'l2d-msg ' + (role === 'user' ? 'is-me' : 'is-her') +
+      (ephemeral ? ' is-ephemeral' : '');
+    var body = document.createElement('div');
+    body.className = 'l2d-say';
+    wrap.appendChild(body);
+    el.log.appendChild(wrap);
+
+    /* 只留最近 8 条。气泡就那么高，堆多了也看不见，
+       反而把滚动距离拉得很长 */
+    while (el.log.children.length > 8) el.log.removeChild(el.log.firstChild);
+
+    renderRich(body, text || '');
+    if (el.clock) el.clock.textContent = clockText();
+    scrollLog();
+    return body;
+  }
+
+  /* 她说一句完整的话（不是流式）：打招呼、摸头回应、报错。
+
+     ephemeral 的不会进 STATE.history，也不会进会话存储。点她一下、
+     摸她一下蹦出来的那句话，不算聊天——下次发消息前会被清掉。 */
+  function say(text, ephemeral) {
+    el.live = null;
+    if (ephemeral) {
+      /* 连点几下只留最新一句，不堆 */
+      var old = el.log.querySelectorAll('.is-ephemeral');
+      for (var i = 0; i < old.length; i++) old[i].remove();
+    }
+    return pushMsg('assistant', text, ephemeral);
+  }
+
+  /* 她动过手的痕迹，一行小胶囊。
+     name 是 __note 时直接用 args.text——服务端检索用这个通道。 */
+  function noteAct(name, args) {
+    if (!el.live || !el.live.parentNode) return;
+    var map = {
+      search_posts: '翻了翻站里的文章',
+      set_theme: args && args.mode === 'light' ? '把页面切到白天了' : '把页面切到夜间了',
+      control_music: args && args.action === 'pause' ? '把歌暂停了'
+        : args && args.action === 'next' ? '换了一首' : '把歌放起来了',
+      toggle_lyric: args && args.show === false ? '把字幕收起来了' : '把字幕放出来了',
+      reset_position: '挪回角落了'
+    };
+    var label = name === '__note'
+      ? String((args && args.text) || '')
+      : (map[name] || '');
+    if (!label) return;
+
+    var wrap = el.live.parentNode;
+    var box = wrap.querySelector('.l2d-acts');
+    if (!box) {
+      box = document.createElement('div');
+      box.className = 'l2d-acts';
+      wrap.insertBefore(box, el.live);
+    }
+    for (var i = 0; i < box.children.length; i++) {
+      if (box.children[i].textContent === label) return;
+    }
+    var chip = document.createElement('span');
+    chip.textContent = label;
+    box.appendChild(chip);
+    scrollLog();
+  }
+
+  /* 历史放 sessionStorage：刷新还在，关掉标签页就清。
+     用 localStorage 的话，几个月后她还会提起你早忘了的事。 */
+  function saveLog() {
+    try {
+      sessionStorage.setItem(LOG_KEY, JSON.stringify(STATE.history.slice(-20)));
+    } catch (e) {}
+  }
+
+  function loadLog() {
+    try {
+      var a = JSON.parse(sessionStorage.getItem(LOG_KEY) || '[]');
+      if (!Array.isArray(a)) return [];
+      return a.filter(function (m) {
+        return m && (m.role === 'user' || m.role === 'assistant') &&
+          typeof m.content === 'string' && m.content;
+      }).slice(-20);
+    } catch (e) {
+      return [];
+    }
+  }
+
+  function rebuildLog() {
+    el.log.textContent = '';
+    STATE.history.forEach(function (m) {
+      pushMsg(m.role === 'user' ? 'user' : 'assistant', m.content);
+    });
+  }
+
+  function remember(q, a) {
+    STATE.history.push({ role: 'user', content: q });
+    STATE.history.push({ role: 'assistant', content: a });
+    if (STATE.history.length > 20) STATE.history = STATE.history.slice(-20);
+    saveLog();
+  }
+
+  function onPoke() {
+    if (drag.justDragged) { drag.justDragged = false; return; }
+    if (STATE.busy) return;
+    STATE.interacted = true;
+
+    if (STATE.open) {
+      say(pick(GREETINGS), true);
+    } else {
+      openBubble();
+      say(contextLine() || pick(GREETINGS), true);
+    }
+
+    reactRandom();
+
+    /* 气泡可能已经被自动打招呼打开，所以聚焦不能写在 else 里，
+       否则第一次点她只会换一句词，光标不进输入框。 */
+    setTimeout(function () {
+      if (!STATE.busy) {
+        try { el.input.focus(); } catch (e) {}
+      }
+    }, 280);
+  }
+
+  function onHoverIn() {
+    /* 拖着走的时候别抬眼看你，手一抖就会在拖和看之间反复横跳 */
+    if (drag.on) return;
+    clearTimeout(hoverTimer);
+    hoverOn = true;
+  }
+
+  function onHoverOut() {
+    clearTimeout(hoverTimer);
+    hoverTimer = setTimeout(function () { hoverOn = false; }, 80);
+  }
+
+  /* ── 拖动 ──────────────────────────────────────────────────────────────
+     她默认钉在右下角，但那块地方有时候正好压着正文、按钮或者返回顶部。
+     拖开就行，位置存本地，下次进来还在那儿。
+
+     拖动和点击靠位移阈值分开：超过 4px 才算拖，否则还是点击。
+     拖过之后的那个 click 必须吞掉，不然一松手就弹出气泡。 */
+  /* 气泡是 absolute 相对 .l2d 定位的，而且比容器宽（240 vs 258/300）、
+     往上长。拖到边上之后点她，气泡会整个跑到屏幕外，看着就像「点了
+     没反应」。所以拖动范围里得把气泡那块的量预留出来。
+
+     横向：气泡 right 对齐容器中心，左边缘落在容器左边界外
+           (bw − 容器宽/2) 的地方。
+     纵向：气泡最高约 280px（抬头 + 消息区 + 输入框）。 */
+  function bubbleRoom() {
+    var w = el.root.offsetWidth;
+    var bw = Math.min(340, window.innerWidth - 32);   /* 跟 CSS 的 width 一致 */
+    return {
+      x: Math.max(0, bw - w * 0.5),
+      y: 280
+    };
+  }
+
+  function clampPos(x, y) {
+    var room = bubbleRoom();
+    var maxX = Math.max(0, window.innerWidth - el.root.offsetWidth - room.x);
+    var maxY = Math.max(0, window.innerHeight - el.root.offsetHeight - room.y);
+    return {
+      x: Math.min(Math.max(0, x), maxX),
+      y: Math.min(Math.max(0, y), maxY)
+    };
+  }
+
+  function setPos(x, y, save) {
+    var p = clampPos(x, y);
+    pos.x = p.x;
+    pos.y = p.y;
+
+    /* 回到原点就把 transform 摘掉，不写一个 0,0 的 translate */
+    el.root.style.transform = (pos.x || pos.y)
+      ? 'translate3d(' + (-pos.x).toFixed(1) + 'px,' + (-pos.y).toFixed(1) + 'px,0)'
+      : '';
+
+    if (save) {
+      try {
+        localStorage.setItem(DRAG.key, JSON.stringify({
+          x: Math.round(pos.x), y: Math.round(pos.y)
+        }));
+      } catch (e) {}
+    }
+  }
+
+  function loadPos() {
+    try {
+      var raw = localStorage.getItem(DRAG.key);
+      if (!raw) return;
+      var o = JSON.parse(raw);
+      /* 换了小屏进来时原来的位置可能已经在屏幕外，setPos 里会再夹一道 */
+      if (o && isFinite(o.x) && isFinite(o.y)) setPos(o.x, o.y);
+    } catch (e) {}
+  }
+
+  function onDragStart(e) {
+    /* 只认左键。触摸和笔没有 button 概念，不拦 */
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+
+    drag.on = true;
+    drag.id = e.pointerId;
+    drag.sx = e.clientX;
+    drag.sy = e.clientY;
+    drag.ox = pos.x;
+    drag.oy = pos.y;
+    drag.moved = false;
+    drag.justDragged = false;
+
+    /* 拖动时把「抬眼看你」压下去，不然她一路仰着头被你拖 */
+    hoverOn = false;
+    clearTimeout(hoverTimer);
+
+    try { e.currentTarget.setPointerCapture(e.pointerId); } catch (err) {}
+  }
+
+  function onDragMove(e) {
+    if (!drag.on || e.pointerId !== drag.id) return;
+
+    var dx = e.clientX - drag.sx;
+    var dy = e.clientY - drag.sy;
+
+    if (!drag.moved) {
+      if (Math.abs(dx) + Math.abs(dy) < DRAG.minDist) return;
+      drag.moved = true;
+      el.root.classList.add('is-dragging');
+    }
+
+    /* 鼠标往左走 dx 是负的，她也要往左，所以是 ox - dx */
+    setPos(drag.ox - dx, drag.oy - dy);
+  }
+
+  function onDragEnd(e) {
+    if (!drag.on) return;
+    drag.on = false;
+    el.root.classList.remove('is-dragging');
+
+    if (drag.moved) {
+      /* 留给紧跟其后的那个 click：吞掉它，别一松手就开气泡 */
+      drag.justDragged = true;
+      setPos(pos.x, pos.y, true);
+    }
+
+    try { e.currentTarget.releasePointerCapture(e.pointerId); } catch (err) {}
+
+    /* 松手时指针可能还停在她身上，把悬停接回来 */
+    if (el.hit.matches(':hover') || el.head.matches(':hover')) {
+      clearTimeout(hoverTimer);
+      hoverOn = true;
+    }
+  }
+
+  function onPat() {
+    if (drag.justDragged) { drag.justDragged = false; return; }
+    if (STATE.busy) return;
+    STATE.interacted = true;
+
+    /* 摸头时把悬停压下去。不然「抬眼看你」和「闭眼笑」叠在一起，
+       头会先抬再笑，反而怪。动作做完鼠标没动，也就不会重新触发。 */
+    hoverOn = false;
+    clearTimeout(hoverTimer);
+
+    if (!STATE.open) openBubble();
+    say(pick(PATS), true);
+    react(Math.random() < 0.55 ? 'happy' : 'shy');
+
+    /* 不抢焦点：摸头是顺手一下，不是要跟她说话。 */
+  }
+
+  function boot() {
+    if (STATE.booting || STATE.ready) return;
+    STATE.booting = true;
+
+    if (!el.root) buildDom();
+    loadPos();
+
+    /* 先让静态图出来顶着（到真正 boot 才挂 src，移动端未点开时不白下 66KB）。 */
+    loadPreview();
+    el.root.classList.add('is-on');
+
+    loadScript(CFG.vendor + 'pixi.min.js')
+      .then(function () { return loadScript(CFG.vendor + 'cubismcore5.min.js'); })
+      .then(function () { return loadScript(CFG.vendor + 'cubism4.min.js'); })
+      .then(initModel)
+      .then(function () {
+        STATE.ready = true;
+        STATE.booting = false;
+        el.root.classList.add('is-ready');
+        el.root.classList.remove('is-failed');
+        document.body.classList.add('l2d-on');
+        el.trigger.hidden = true;
+        maybeGreet();
+        scheduleIdle();
+      })
+      .catch(function (err) {
+        STATE.booting = false;
+        console.warn('[l2d]', err && err.message);
+        /* 失败后别让进度条一直转：先收掉，把触发按钮亮出来。
+           再自动重试一次，省得一次瞬时失败要等到手动点击才恢复。 */
+        el.root.classList.add('is-failed');
+        el.trigger.hidden = false;
+        if (!bootRetried) {
+          bootRetried = true;
+          setTimeout(function () {
+            el.root.classList.remove('is-failed');
+            el.trigger.hidden = true;
+            boot();
+          }, 6000);
+        }
+      });
+  }
+
+  function initModel() {
+    if (app) {
+      try { app.destroy(true); } catch (e) {}
+      app = null;
+      model = null;
+    }
+    var w = el.canvas.clientWidth || 280;
+    var h = el.canvas.clientHeight || 400;
+    var dpr = Math.min(window.devicePixelRatio || 1, 2);
+
+    app = new PIXI.Application({
+      width: w,
+      height: h,
+      resolution: dpr,
+      autoDensity: true,
+      backgroundAlpha: 0,
+      antialias: true,
+      powerPreference: 'low-power'
+    });
+    el.canvas.appendChild(app.view);
+    app.view.style.width = '100%';
+    app.view.style.height = '100%';
+
+    return PIXI.live2d.Live2DModel.from(CFG.model, { autoInteract: false })
+      .then(function (m) {
+        model = m;
+        app.stage.addChild(m);
+        layout();
+
+        /* 三件事都写在渲染前，顺序不能乱：Cubism 每帧会把参数重置回默认值，
+           设一次不保持，只能每帧按住。
+
+           时机很关键。库里的 update 是这样跑的：动作 → 表情 → 眨眼 → 物理
+           → 发 beforeModelUpdate → coreModel.update() 算网格 → loadParameters()
+           把参数还原。所以写在 ticker 或渲染前都会被还原掉，眼睛闭不上、
+           嘴张不开。beforeModelUpdate 是唯一“物理算完、网格还没算”的缝隙。
+
+           1) 水印：作者把「带水印 / 无水印」做成两套部件，靠 Paramcol_3 切。
+           2) 动作：见上面 ANIMS。
+           3) 口型：说话时驱动 ParamMouthOpenY。放最后，说话时口型优先。 */
+        var core = null;
+        var mouthPhase = 0;
+        var wasSpeaking = false;
+        try { core = m.internalModel.coreModel; } catch (e) {}
+
+        /* 调试钩子：控制台里能直接摸参数，验收脚本也靠它。 */
+        window.__l2d = { app: app, model: m, core: core };
+
+        if (core) {
+          m.internalModel.on('beforeModelUpdate', function () {
+            try { core.setParameterValueById('Paramcol_3', 1); } catch (e) {}
+
+            /* 动作是「叠加」在模型算出来的姿势上的，不是覆盖。
+
+               直接覆盖会出两个问题，看着就是头在闪：
+               1) 模型每帧先算完光标跟随和呼吸，我们再把头角度盖成 0 起步，
+                  动作一结束又弹回视线角度——起落各跳一下；
+               2) 上一个动作没放完就被下一个打断时，头先归零再起。
+
+               所以只写差值，而且用一个 70ms 左右的时间常数淡入淡出：
+               打断时从当前叠加量直接往新目标走，中间不经过 0。 */
+            var now = performance.now();
+            var dt = lastTick ? Math.min(now - lastTick, 120) : 16.7;
+            lastTick = now;
+            var ease = 1 - Math.exp(-dt / 70);
+
+            var target = null;
+            if (anim) {
+              var u = (now - anim.t0) / anim.dur;
+              if (u >= 1) anim = null;
+              else target = anim.fn(u);
+            }
+
+            /* 悬停：抬眼看你。走单独一条 180ms 曲线，比动作的 70ms 慢，
+               不然鼠标一扫过去她就像被弹了一下。 */
+            hover += ((hoverOn ? 1 : 0) - hover) * (1 - Math.exp(-dt / 180));
+            if (hover > 0.003) {
+              if (!target) target = {};
+              target.ParamAngleY = (target.ParamAngleY || 0) - 5 * hover;
+              target.ParamAngleZ = (target.ParamAngleZ || 0) + 2.2 * hover;
+              target.ParamEyeBallY = (target.ParamEyeBallY || 0) + 0.14 * hover;
+              target.ParamBrowLY = (target.ParamBrowLY || 0) + 0.34 * hover;
+              target.ParamBrowRY = (target.ParamBrowRY || 0) + 0.34 * hover;
+              target.ParamMouthForm = (target.ParamMouthForm || 0) + 0.1 * hover;
+            }
+
+            var k;
+            if (target) {
+              for (k in target) if (!(k in mix)) mix[k] = 0;
+            }
+
+            for (k in mix) {
+              var tv = (target && k in target) ? target[k] : 0;
+              mix[k] += (tv - mix[k]) * ease;
+              if (Math.abs(mix[k]) < 0.002 && tv === 0) {
+                delete mix[k];
+                continue;
+              }
+              try {
+                /* 叠加不能超范围：光标停在角落时 focus 已经 +20°，再叠 18° 就破了。 */
+                var idx = core.getParameterIndex(k);
+                var v = core.getParameterValueById(k) + mix[k];
+                if (idx >= 0) {
+                  var lo = core.getParameterMinimumValue(idx);
+                  var hi = core.getParameterMaximumValue(idx);
+                  if (v < lo) v = lo;
+                  if (v > hi) v = hi;
+                }
+                core.setParameterValueById(k, v);
+              } catch (e) {}
+            }
+
+            if (STATE.speaking) {
+              wasSpeaking = true;
+              mouthPhase += 0.34;
+              var v = Math.abs(Math.sin(mouthPhase)) * (0.45 + 0.35 * Math.abs(Math.sin(mouthPhase * 0.41)));
+              try { core.setParameterValueById('ParamMouthOpenY', v * 0.7); } catch (e) {}
+            } else if (wasSpeaking) {
+              wasSpeaking = false;
+              try { core.setParameterValueById('ParamMouthOpenY', 0); } catch (e) {}
+            }
+          });
+        }
+
+        if (!modelGlobalBound) {
+          modelGlobalBound = true;
+          bindFocus();
+          document.addEventListener('visibilitychange', onVisibility);
+          window.addEventListener('resize', debounce(function () {
+            resize();
+          }, 220));
+        }
+      });
+  }
+
+  function layout() {
+    if (!model || !app) return;
+    var w = app.renderer.width / app.renderer.resolution;
+    var h = app.renderer.height / app.renderer.resolution;
+    var im = model.internalModel;
+    var scale = (h * 0.99) / im.originalHeight;
+    model.anchor.set(0.5, 1);
+    model.scale.set(scale);
+    model.x = w * 0.5;
+    model.y = h;
+  }
+
+  function resize() {
+    if (!app || !model) return;
+    var w = el.canvas.clientWidth;
+    var h = el.canvas.clientHeight;
+    if (!w || !h) return;
+    app.renderer.resize(w, h);
+    layout();
+    /* 窗口变小后存的位置可能已经在屏幕外，重新夹一道 */
+    if (el.root) setPos(pos.x, pos.y);
+  }
+
+  function onVisibility() {
+    if (!app) return;
+    if (document.hidden) app.ticker.stop();
+    else app.ticker.start();
+  }
+
+  /* 视线跟随。
+
+     不用 model.focus()。它收的是舞台坐标，内部走 toModelPosition → 归一化
+     → atan2 → 取单位向量，所以：
+       1) 传 -1..1 这种归一化值，等于说「画布左上角附近的某个点」，方向恒定
+          指向左上，她会一直斜着眼看左边；
+       2) 它永远返回单位向量，算不出「正前方」，focus(0,0) 同样指左上。
+
+     直接驱动 focusController，它收的才是 -1..1：x 正 = 看画面右侧，
+     y 正 = 低头（ParamAngleY 正为低头，实测）。方向按模型中心算，
+     这样鼠标在她右边她就往右看，而不是按视口中心算。 */
+  function bindFocus() {
+    document.addEventListener('pointermove', function (e) {
+      if (!model || !app) return;
+      if (raf) return;
+      var cx = e.clientX, cy = e.clientY;
+      raf = requestAnimationFrame(function () {
+        raf = 0;
+        try {
+          var r = app.view.getBoundingClientRect();
+          var ox = r.left + r.width * 0.5;
+          var oy = r.top + r.height * 0.5;
+
+          /* 按「到哪一侧边界」分别归一化，不能用视口半宽除：
+             她在右下角，右边只剩一百多像素，统一除半宽的话鼠标推到最右
+             也只有 0.1 的偏移，看着像没反应。 */
+          var dx = cx - ox, dy = cy - oy;
+          var fx = dx >= 0 ? dx / Math.max(1, window.innerWidth - ox)
+                           : dx / Math.max(1, ox);
+          var fy = dy >= 0 ? dy / Math.max(1, window.innerHeight - oy)
+                           : dy / Math.max(1, oy);
+
+          model.internalModel.focusController.focus(fx * 0.85, fy * 0.85);
+        } catch (err) {}
+      });
+    }, { passive: true });
+
+    /* 鼠标移出窗口时把视线收回正前方。这里必须是 focusController 的 (0,0)，
+       走 model.focus 会得到左上角。 */
+    function recenter() {
+      if (!model) return;
+      try { model.internalModel.focusController.focus(0, 0); } catch (err) {}
+    }
+
+    document.addEventListener('pointerout', function (e) {
+      if (e.relatedTarget || e.toElement) return;
+      recenter();
+    });
+
+    window.addEventListener('blur', recenter);
+  }
+
+  function maybeGreet() {
+    var KEY = 'l2d-greeted';
+    try {
+      if (sessionStorage.getItem(KEY)) return;
+      sessionStorage.setItem(KEY, '1');
+    } catch (e) {}
+
+    setTimeout(function () {
+      if (STATE.open) return;
+
+      /* 站主：先问后端有没有话要说。后端只会在「隔了一天以上没来」时
+         才给句子，其余时候返回空，那就什么都不说——比套话自然。 */
+      if (ownerToken) {
+        fetch(CFG.api.replace(/\/chat$/, '/greet'), {
+          method: 'POST',
+          headers: { 'X-L2D-Owner': ownerToken }
+        }).then(function (r) { return r.json(); }).then(function (j) {
+          var line = j && String(j.text || '').trim();
+          if (!line || STATE.open || STATE.interacted) return;
+          openBubble();
+          say(line);
+          STATE.history.push({ role: 'assistant', content: line });
+          saveLog();
+          react('happy');
+          setTimeout(function () {
+            if (!STATE.busy && !STATE.interacted) closeBubble();
+          }, 6200);
+        }).catch(function () {});
+        return;
+      }
+
+      openBubble();
+      if (STATE.history.length) rebuildLog();
+      else say(contextLine() || pick(GREETINGS));
+      react('happy');
+      /* 用户一旦自己点开过，就不再自动收 */
+      setTimeout(function () {
+        if (!STATE.busy && !STATE.interacted) closeBubble();
+      }, 5200);
+    }, 1600);
+  }
+
+  function setBusy(b) {
+    STATE.busy = b;
+    /* 思考等待首字期间不动嘴，收到流式正文后再开启 speaking；结束时统一收口。 */
+    if (!b) STATE.speaking = false;
+    el.send.disabled = b;
+  }
+
+  function ask(raw) {
+    var q = String(raw || '').trim();
+    if (!q || STATE.busy) return;
+    if (q.length > 120) q = q.slice(0, 120);
+
+    if (!STATE.open) openBubble();
+    STATE.interacted = true;
+
+    setBusy(true);
+    react('think');
+
+    /* 逗她时蹦出来的话不算对话，发消息前清掉 */
+    var eph = el.log.querySelectorAll('.is-ephemeral');
+    for (var i = 0; i < eph.length; i++) eph[i].remove();
+
+    /* 先把你的话放上去，再给她留个位置放三个点。
+       她开口之前气泡不能空着，那会让人以为没发出去。 */
+    pushMsg('user', q);
+    el.live = pushMsg('assistant', '');
+    el.live.innerHTML = '<span class="l2d-thinking"><i></i><i></i><i></i></span>';
+
+    var msgs = STATE.history.concat([{ role: 'user', content: q }]).slice(-CFG.turns * 2);
+
+    var headers = { 'Content-Type': 'application/json' };
+    if (ownerToken) headers['X-L2D-Owner'] = ownerToken;
+
+    fetch(CFG.api, {
+      method: 'POST',
+      headers: headers,
+      body: JSON.stringify({ messages: msgs, context: pageContext(), visitor_id: visitorId || undefined })
+    }).then(function (res) {
+      if (!res.ok) {
+        return res.text().then(function (t) {
+          var msg = '';
+          try { msg = JSON.parse(t).error || ''; } catch (e) { msg = ''; }
+          throw new Error(msg || ('HTTP ' + res.status));
+        });
+      }
+      return readStream(res);
+    }).then(function (out) {
+      var text = String((out && out.text) || '');
+      var acts = (out && out.acts) || 0;
+
+      setBusy(false);
+      react('nod');
+
+      /* 工具已经在前端执行完了（readStream 里读 event: act）。
+         这里只处理文字。偶尔模型还会写 [[ACT:]] 旧标记，剔掉就行。 */
+      var clean = text.replace(/\[\[ACT:[a-z:]+\]\]/gi, '').trim();
+
+      if (clean) {
+        renderRich(el.live, clean);
+        remember(q, clean);
+      } else if (acts > 0) {
+        /* 只调了工具、一句没说——气泡不能空着 */
+        renderRich(el.live, '好，弄了');
+        remember(q, '好，弄了');
+      } else {
+        /* 她一个字没吐。把占位那条拆掉，换一句实话 */
+        if (el.live && el.live.parentNode) el.live.parentNode.remove();
+        el.live = null;
+        say('……我走神了，再说一遍？');
+      }
+      scrollLog();
+    }).catch(function (err) {
+      setBusy(false);
+      if (el.live && el.live.parentNode) el.live.parentNode.remove();
+      el.live = null;
+      say(errorLine(err));
+    });
+  }
+
+  function readStream(res) {
+    if (!res.body || !res.body.getReader) {
+      return res.text().then(function (t) {
+        if (el.live) renderRich(el.live, t);
+        return { text: t, acts: 0 };
+      });
+    }
+
+    var reader = res.body.getReader();
+    var decoder = new TextDecoder();
+    var buf = '';
+    var full = '';
+    var evt = '';          /* 当前 SSE 事件名，遇到空行重置 */
+    var acted = 0;         /* 这轮执行了几个工具 */
+
+    function processLine(line) {
+      if (!line) { evt = ''; return; }
+      if (line.charAt(0) === ':') return;
+
+      /* 事件名。后端推工具调用时是 event: act + data: {...} */
+      if (line.indexOf('event:') === 0) {
+        evt = line.slice(6).trim();
+        return;
+      }
+
+      if (line.indexOf('data:') !== 0) return;
+
+      var payload = line.slice(5).trim();
+      if (!payload || payload === '[DONE]') return;
+
+      if (evt === 'act') {
+        try {
+          var o = JSON.parse(payload);
+          if (o && o.name && runTool(o.name, o.args)) {
+            acted++;
+            noteAct(o.name, o.args);
+          }
+        } catch (e) {}
+        return;
+      }
+
+      /* 服务端自己检索的痕迹。前端不执行任何东西，只记一笔 */
+      if (evt === 'note') {
+        try {
+          var n = JSON.parse(payload);
+          if (n && n.t) noteAct('__note', { text: String(n.t) });
+        } catch (e) {}
+        return;
+      }
+
+      try {
+        var j = JSON.parse(payload);
+        var d = j.choices && j.choices[0] && j.choices[0].delta;
+        var t = d && d.content;
+        if (t) {
+          STATE.speaking = true;
+          full += t;
+          if (el.live) renderRich(el.live, stripAct(full));
+          scrollLog();
+        }
+      } catch (e) {}
+    }
+
+    function pump() {
+      return reader.read().then(function (r) {
+        if (r.done) {
+          buf += decoder.decode();
+          if (buf) processLine(buf.replace(/\r$/, ''));
+          return { text: full, acts: acted };
+        }
+        buf += decoder.decode(r.value, { stream: true });
+
+        var idx;
+        while ((idx = buf.indexOf('\n')) >= 0) {
+          var line = buf.slice(0, idx).replace(/\r$/, '');
+          buf = buf.slice(idx + 1);
+          processLine(line);
+        }
+        return pump();
+      });
+    }
+
+    return pump();
+  }
+
+  function errorLine(err) {
+    var m = String((err && err.message) || '');
+    if (m.indexOf('no-key') >= 0) return '我还没接上脑子，站主没给我配钥匙，先这样吧';
+    if (m.indexOf('quota') >= 0) return '今天说太多了，明天再来';
+    if (m.indexOf('rate') >= 0) return '你问得有点快，等我一下';
+    return '连不上了，可能是我这边的问题，等会儿再试';
+  }
+
+  function schedule() {
+    var isMobile = window.matchMedia('(max-width: 768px)').matches;
+    if (isMobile) {
+      if (!el.root) buildDom();
+      el.trigger.hidden = false;
+      return;
+    }
+    setTimeout(boot, CFG.delay);
+  }
+
+  if (document.readyState === 'complete') schedule();
+  else window.addEventListener('load', schedule);
+
+  document.addEventListener('pjax:complete', function () {
+    if (el.root && !el.root.isConnected) {
+      document.body.appendChild(el.root);
+    }
+  });
+})();
